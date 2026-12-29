@@ -92,6 +92,30 @@ function findTextNode(root: Node, value: string): Text | null {
   return null;
 }
 
+/**
+ * Chrome merging a block's adjacent text and wrapping each run, out of the
+ * page's world. The translation is the identity, so whatever the block shows
+ * must equal what the renderer last wrote.
+ */
+function retranslateFromIsolatedWorld(block: Element): void {
+  for (const child of [...block.childNodes]) {
+    if (!(child instanceof Text) || child.parentNode !== block) continue;
+    const run: Text[] = [];
+    for (let next = child.nextSibling; next instanceof Text; next = next.nextSibling) run.push(next);
+    if (run.length > 0) nativeSetData(child, child.data + run.map((node) => node.data).join(''));
+    for (const node of run) nativeRemoveChild.call(block, node);
+    displaceFromIsolatedWorld(child, child.data);
+  }
+}
+
+function PiecesCase({ a, b, extra = false }: { a: number; b: number; extra?: boolean }) {
+  return (
+    <p>
+      {a} tokens{extra && ' (last call)'} and {b} left
+    </p>
+  );
+}
+
 describe('installTranslationResilience', () => {
   let uninstall: () => void;
 
@@ -219,6 +243,42 @@ describe('installTranslationResilience', () => {
 
     expect(container.textContent).toContain('5');
     expect(container.textContent).not.toContain('4');
+  });
+
+  it('keeps every piece current when the run is re-translated right after a page write', async () => {
+    document.documentElement.classList.add('translated-ltr');
+    await flushMicrotasks();
+    const { container, rerender } = render(<PiecesCase a={1} b={2} />);
+    const block = container.firstElementChild as Element;
+    retranslateFromIsolatedWorld(block);
+    await flushMicrotasks();
+
+    for (const step of [1, 2, 3]) {
+      rerender(<PiecesCase a={step * 10} b={step * 100} />);
+      expect(block.textContent).toBe(`${step * 10} tokens and ${step * 100} left`);
+      retranslateFromIsolatedWorld(block);
+      await flushMicrotasks();
+      expect(block.textContent).toBe(`${step * 10} tokens and ${step * 100} left`);
+    }
+  });
+
+  it('does not take text the page just mounted for the translation of its neighbour', async () => {
+    document.documentElement.classList.add('translated-ltr');
+    await flushMicrotasks();
+    const { container, rerender } = render(<PiecesCase a={1} b={2} />);
+    const block = container.firstElementChild as Element;
+    retranslateFromIsolatedWorld(block);
+    await flushMicrotasks();
+
+    rerender(<PiecesCase a={1} b={2} extra />);
+    retranslateFromIsolatedWorld(block);
+    await flushMicrotasks();
+    rerender(<PiecesCase a={1} b={3} extra />);
+    expect(block.textContent).toBe('1 tokens (last call) and 3 left');
+    retranslateFromIsolatedWorld(block);
+    await flushMicrotasks();
+    rerender(<PiecesCase a={4} b={3} />);
+    expect(block.textContent).toBe('4 tokens and 3 left');
   });
 
   it('unmounts a translated tree cleanly', () => {

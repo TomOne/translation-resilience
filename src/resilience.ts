@@ -411,13 +411,19 @@ function mergeCarrierFor(removed: Text, record: MutationRecord, now: number): Te
   return carrier;
 }
 
+/** Whether writing `value` appends the next Text sibling's content to the node, as normalize() does. */
+function mergesNextText(node: Node, value: string | null): boolean {
+  const next = node.nextSibling;
+  return next instanceof Text && next.data !== '' && value === (node.nodeValue ?? '') + next.data;
+}
+
 function snapshotValue(node: Text): string {
   return recentOldValues.get(node)?.value ?? node.nodeValue ?? '';
 }
 
 /** Returns true if a displacement group was registered. */
 function handleDisplacedText(removed: Text, record: MutationRecord, now: number): boolean {
-  const run = replacementRunFor(removed, record);
+  const run = replacementRunFor(removed, record).filter((node) => !insertedByPage.has(node));
   if (run.length > 0) {
     const group: DisplacementGroup = {
       parent: record.target,
@@ -661,6 +667,13 @@ function registerChildrenMerge(merge: ChildrenMerge, valuesBefore: Map<Node, str
  * leave notes that nothing would otherwise clear.
  */
 let movedByPage = new WeakSet<Node>();
+/**
+ * Text nodes the page inserted through the patched DOM methods. A renderer
+ * mounting text next to a text node that a translator displaces moments later
+ * leaves the same records as a translator swapping one for the other, but the
+ * page's own text never stands in for another of its nodes.
+ */
+const insertedByPage = new WeakSet<Node>();
 let pageMovesNoted = false;
 
 function notePageMove(node: Node): void {
@@ -737,6 +750,7 @@ function processRecordBatch(records: MutationRecord[]): void {
     if (record.type === 'childList') {
       for (const added of record.addedNodes) {
         if (added.nodeName === 'FONT') sawTranslatorActivity = true;
+        else if (added instanceof Text && movedByPage.has(added)) insertedByPage.add(added);
         if (record.nextSibling) {
           const entry = recentInsertedBefore.get(record.nextSibling) ?? { at: now, nodes: [] };
           entry.at = now;
@@ -1318,6 +1332,22 @@ export function installTranslationResilience(options: TranslationResilienceOptio
     return node;
   };
 
+  /**
+   * A write by the page is authoritative, but its characterData record looks
+   * just like a translator's: read back later, its oldValue would pass for the
+   * node's pre-translation text, and a merge within the correlation window
+   * would not be recognised. Records already queued may be the translator's,
+   * so they are folded in first and the write's own record is then discarded.
+   * A translator sharing the page's realm writes through here too, so a write
+   * that merges the next Text sibling into the node keeps its record.
+   */
+  const writeAsPage = (node: Node, value: string | null, write: () => void): void => {
+    const observed = observer !== null && node.parentNode !== null && !mergesNextText(node, value);
+    if (observed) drainPendingRecords();
+    write();
+    if (observed) observer?.takeRecords();
+  };
+
   const restoreAfterWrite = (node: Node): void => {
     if (!(node instanceof Text)) return;
     if (node.parentNode === null) {
@@ -1333,7 +1363,7 @@ export function installTranslationResilience(options: TranslationResilienceOptio
     get: natives.nodeValueDescriptor.get,
     set(this: Node, value: string | null) {
       sentinelSyncCheck();
-      natives.setNodeValue(this, value);
+      writeAsPage(this, value, () => natives.setNodeValue(this, value));
       restoreAfterWrite(this);
     },
   });
@@ -1344,7 +1374,7 @@ export function installTranslationResilience(options: TranslationResilienceOptio
     get: natives.dataDescriptor.get,
     set(this: CharacterData, value: string) {
       sentinelSyncCheck();
-      natives.setData(this, value);
+      writeAsPage(this, value, () => natives.setData(this, value));
       restoreAfterWrite(this);
     },
   });
